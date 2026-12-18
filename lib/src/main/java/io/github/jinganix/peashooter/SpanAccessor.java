@@ -65,7 +65,9 @@ public interface SpanAccessor {
    * failure propagates (with any restore failure suppressed).
    *
    * <p>The returned scope is single-use on the calling thread: close it exactly once via
-   * try-with-resources on the same thread. A second close is a no-op; closing from another thread
+   * try-with-resources on the same thread. A second close after a successful close is a no-op; if a
+   * close fails while restoring the previous span, the scope is not consumed and the close may be
+   * retried on the owning thread instead of leaking the installed span. Closing from another thread
    * throws {@link IllegalStateException} without consuming the scope, so the owning thread can
    * still restore the previous span.
    *

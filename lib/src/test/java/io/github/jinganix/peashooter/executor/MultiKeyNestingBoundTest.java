@@ -58,6 +58,22 @@ class MultiKeyNestingBoundTest {
   }
 
   @Test
+  @DisplayName("should reject when duplicates hide the bound until a later distinct key")
+  void shouldRejectWhenDuplicatesHideBoundUntilLaterDistinctKey() {
+    List<String> keys = new ArrayList<>();
+    keys.add("dup");
+    keys.add("dup");
+    for (int i = 0; i < MultiKeyNesting.MAX_MULTI_KEYS - 1; i++) {
+      keys.add("k-" + i);
+    }
+    keys.add("k-" + (MultiKeyNesting.MAX_MULTI_KEYS - 1));
+
+    assertThatThrownBy(() -> MultiKeyNesting.lockKeys(keys))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("too many distinct keys");
+  }
+
+  @Test
   @DisplayName("should reject a collection that reports oversize but yields nothing")
   void shouldRejectOversizeReportWithNoElements() {
     AbstractCollection<String> misreporting =

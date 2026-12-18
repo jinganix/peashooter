@@ -39,6 +39,18 @@ class KeySanitizerSupplementaryTest {
   }
 
   @Test
+  @DisplayName("should sanitize supplementary format controls outside the known ranges")
+  void shouldSanitizeSupplementaryFormatControlsOutsideKnownRanges() {
+    // U+13430 EGYPTIAN HIEROGLYPH VERTICAL JOINER and U+110BD KAITHI NUMBER SIGN (both Cf)
+    // are neutralized only by the Character.getType(FORMAT) fallback, not the explicit ranges.
+    String joiner = new String(Character.toChars(0x13430));
+    String numberSign = new String(Character.toChars(0x110BD));
+
+    assertThat(KeySanitizer.sanitize("a" + joiner + "b")).isEqualTo("a_b");
+    assertThat(KeySanitizer.sanitize("a" + numberSign + "b")).isEqualTo("a_b");
+  }
+
+  @Test
   @DisplayName("should keep clean supplementary characters as is")
   void shouldKeepCleanSupplementary() {
     // U+1F600 GRINNING FACE (So): not a control/format, must pass through.

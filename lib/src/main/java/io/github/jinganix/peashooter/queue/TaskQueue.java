@@ -23,6 +23,7 @@ import io.github.jinganix.peashooter.trace.ErrorPolicy;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,12 +36,17 @@ import org.slf4j.LoggerFactory;
  * <p><b>Executor submission failures (fail-fast, never discard-all):</b> when {@link
  * Executor#execute(Runnable)} throws while scheduling the queue runner, only the triggering
  * submission fails: its {@link RejectionAware} callback (if any) is notified and the original
- * failure (usually {@link RejectedExecutionException}) propagates to the triggering submitter. The
- * rest of the backlog is preserved in order for the next submission to resume. A submission that
- * only joined an in-flight runner claim (because another submit had already claimed it) is part of
- * that preserved backlog: it is neither notified nor dropped, and it runs when a later submission
- * for the same queue resumes the drain. A saturated pool therefore fails one submit, never discards
- * the key's backlog.
+ * failure (usually {@link RejectedExecutionException}) propagates to the triggering submitter. That
+ * removes the triggering task; every other queued task is preserved in order, including a peer that
+ * only joined the same claimed runner behind the trigger (it is neither notified nor dropped). When
+ * such a peer survives, the preserved head is resumed at once on its own executor — discarding and
+ * notifying any head whose executor rejects as well, while an executor {@link Error} stays loud and
+ * keeps the whole backlog for the next submit — instead of waiting for another submission. An
+ * executor that dispatches the runner and only then throws is decided by the handoff claim: a
+ * runner that claimed it owns the drain and the failure is logged, not propagated, while a throw
+ * that claims it first neutralizes the queued command and fails the submission with that failure. A
+ * saturated pool therefore fails the submissions whose executors reject, never discards the whole
+ * key backlog.
  *
  * <p><b>Task body failures (at-most-once):</b> ordinary {@link Throwable}s from a task {@link
  * Runnable} are logged and the queue continues with the next task, except an interrupt-carrying
@@ -923,12 +929,14 @@ public class TaskQueue {
   /**
    * Resumes survivors after a submit/enqueue-hook scheduling failure (fail one, preserve rest).
    *
-   * <p>Schedules the preserved backlog head via plain {@code execute}: the handshake box is an
-   * optimization, correctness needs only the head-miss check below to tell a scheduling failure
-   * (head never polled, still linked) from an inline runner failure (head polled, runner owns the
-   * drain). Scheduling failures discard one head and continue with the next; an inline {@link
-   * Error} stays loud while any other after-start throw is logged and the runner-owned drain is
-   * left alone. Never throws for scheduling failures (each is notified to its own head).
+   * <p>Schedules the preserved backlog head through a one-shot {@link ResumedRunner}: the atomic
+   * claim tells a scheduling failure (the throw disarmed the command, so no executor can run it)
+   * from a runner that already started (the runner claimed it and owns the drain), even when the
+   * executor dispatched the command and threw before its worker started. A scheduling failure
+   * discards one head and continues with the next, and a scheduling {@link Error} stays loud (the
+   * claim is dropped and the whole backlog stays queued for the next submit); any other throw after
+   * the runner claimed the resumption is logged and the runner-owned drain is left alone. Never
+   * throws for exception scheduling failures (each is notified to its own head).
    *
    * @param first executor to try first (already the repointed claim)
    */
@@ -945,37 +953,14 @@ public class TaskQueue {
         toTry = headNow.executor();
         current = toTry;
       }
+      ResumedRunner resumption = new ResumedRunner(runner);
       try {
-        toTry.execute(runner);
+        toTry.execute(resumption);
         return;
       } catch (Throwable survivorFailure) {
-        boolean stillQueued;
-        synchronized (lock) {
-          stillQueued = headNow.linked;
-        }
-        if (stillQueued) {
-          boolean removed = discardHeadAndRepoint(headNow);
-          Executor next;
-          synchronized (lock) {
-            next = current;
-          }
-          if (removed) {
-            notifyDiscardedContained(headNow.runnable(), survivorFailure);
-          }
-          if (!removed) {
-            // A concurrent runner polled the head and owns the drain; the pin stays busy
-            // until that runner finishes, so reconciling here is a no-op.
-            onRunnerFinished();
-            return;
-          }
-          if (next == null) {
-            // All survivors rejected and the queue is empty: release the pin so the entry
-            // can idle-evict instead of staying pinned resident.
-            onRunnerFinished();
-            return;
-          }
-          toTry = next;
-        } else {
+        if (!resumption.disarm()) {
+          // The runner claimed the resumption and owns the drain: the throw is not a scheduling
+          // failure, so keep the backlog and never schedule a second runner.
           if (survivorFailure instanceof Error err) {
             throw err;
           }
@@ -986,7 +971,71 @@ public class TaskQueue {
               survivorFailure.getMessage());
           return;
         }
+        if (survivorFailure instanceof Error err) {
+          // Fail open like the other executor-Error paths: keep the whole backlog, drop the runner
+          // claim so the next submit resumes it, and stay loud instead of swallowing the Error in
+          // the head's rejection notice.
+          clearClaim();
+          throw err;
+        }
+        boolean removed = discardHeadAndRepoint(headNow);
+        Executor next;
+        synchronized (lock) {
+          next = current;
+        }
+        if (removed) {
+          notifyDiscardedContained(headNow.runnable(), survivorFailure);
+        }
+        if (!removed) {
+          // A concurrent runner polled the head and owns the drain; the pin stays busy
+          // until that runner finishes, so reconciling here is a no-op.
+          onRunnerFinished();
+          return;
+        }
+        if (next == null) {
+          // All survivors rejected and the queue is empty: release the pin so the entry
+          // can idle-evict instead of staying pinned resident.
+          onRunnerFinished();
+          return;
+        }
+        toTry = next;
       }
+    }
+  }
+
+  /**
+   * One-shot backlog-resumption command. An executor may dispatch the command and still throw
+   * before its worker starts; the single atomic state transition makes the outcome exclusive: the
+   * worker that claimed it drains, and a throw that disarms it first leaves a no-op command that
+   * can never run a later drain.
+   */
+  private static final class ResumedRunner implements Runnable {
+    private static final int PENDING = 0;
+    private static final int RUNNING = 1;
+    private static final int DISARMED = 2;
+
+    private final Runnable drain;
+    private final AtomicInteger state = new AtomicInteger(PENDING);
+
+    ResumedRunner(Runnable drain) {
+      this.drain = drain;
+    }
+
+    @Override
+    public void run() {
+      if (state.compareAndSet(PENDING, RUNNING)) {
+        drain.run();
+      }
+    }
+
+    /**
+     * Disarms the command before any worker claimed it.
+     *
+     * @return {@code true} when disarmed here (no runner will drain); {@code false} when a runner
+     *     already claimed it
+     */
+    boolean disarm() {
+      return state.compareAndSet(PENDING, DISARMED);
     }
   }
 

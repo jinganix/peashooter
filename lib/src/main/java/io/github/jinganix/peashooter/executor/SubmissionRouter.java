@@ -69,17 +69,25 @@ final class SubmissionRouter {
     try {
       queue = queues.getForSubmit(key);
     } catch (Throwable providerFailure) {
-      try {
-        RejectionAware.dispatch(runnable, providerFailure);
-      } catch (Throwable dispatchFailure) {
-        if (dispatchFailure != providerFailure) {
-          providerFailure.addSuppressed(dispatchFailure);
-        }
-        log.error("Rejection callback failed for provider failure", dispatchFailure);
-      }
+      dispatchProviderFailure(runnable, providerFailure);
       throw ErrorPolicy.UNCHECKED.rethrowUnchecked(providerFailure);
     }
     queue.execute(selectExecutor(key, queue, runnable, false), runnable);
+  }
+
+  /**
+   * Notifies a submission whose queue fence failed before enqueue, containing a throwing rejection
+   * callback so the original provider failure always surfaces to the caller.
+   */
+  private static void dispatchProviderFailure(TraceRunnable runnable, Throwable providerFailure) {
+    try {
+      RejectionAware.dispatch(runnable, providerFailure);
+    } catch (Throwable dispatchFailure) {
+      if (dispatchFailure != providerFailure) {
+        providerFailure.addSuppressed(dispatchFailure);
+      }
+      log.error("Rejection callback failed for provider failure", dispatchFailure);
+    }
   }
 
   /**
@@ -97,14 +105,7 @@ final class SubmissionRouter {
     try {
       queue = queues.getForSubmit(key);
     } catch (Throwable providerFailure) {
-      try {
-        RejectionAware.dispatch(runnable, providerFailure);
-      } catch (Throwable dispatchFailure) {
-        if (dispatchFailure != providerFailure) {
-          providerFailure.addSuppressed(dispatchFailure);
-        }
-        log.error("Rejection callback failed for provider failure", dispatchFailure);
-      }
+      dispatchProviderFailure(runnable, providerFailure);
       if (providerFailure instanceof Exception) {
         log.warn(
             "Task queue provider failed for async key '{}'; submission future already completed",
@@ -203,7 +204,15 @@ final class SubmissionRouter {
   /** Shared single-key sync enqueue: wraps {@code task} in an ordered span. */
   void submitSync(String key, Runnable task) {
     TraceRunnable runnable = OrderedTraceRunnable.forKey(tracer, key, true, task);
-    TaskQueue queue = queues.getForSubmit(key);
+    TaskQueue queue;
+    try {
+      queue = queues.getForSubmit(key);
+    } catch (Throwable providerFailure) {
+      // Same rejection notice as the async paths: the internal future is never returned to a
+      // sync caller, so the delegate's RejectionAware callback is its only notification.
+      dispatchProviderFailure(runnable, providerFailure);
+      throw ErrorPolicy.UNCHECKED.rethrowUnchecked(providerFailure);
+    }
     queue.execute(selectExecutor(key, queue, runnable, true), runnable);
   }
 

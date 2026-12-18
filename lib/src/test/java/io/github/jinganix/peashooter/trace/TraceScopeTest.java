@@ -629,6 +629,47 @@ class TraceScopeTest {
   }
 
   @Test
+  @DisplayName("should propagate a restore Error after a successful untraced delegate")
+  void shouldPropagateRestoreErrorAfterSuccessfulUntracedDelegate() {
+    // Given a previous span, a failing install (untraced fallback), and a failing restore Error
+    Span previous = Span.child(new DefaultTracer(), null);
+    AssertionError restoreError = new AssertionError("restore boom");
+    AtomicBoolean failInstall = new AtomicBoolean(false);
+    AtomicBoolean armed = new AtomicBoolean(false);
+    AtomicBoolean delegateRan = new AtomicBoolean(false);
+    DefaultTracer tracer =
+        new DefaultTracer() {
+          @Override
+          public void setSpan(Span span) {
+            if (failInstall.getAndSet(false)) {
+              super.setSpan(span);
+              throw new RuntimeException("install boom");
+            }
+            if (armed.get() && span == previous) {
+              throw restoreError;
+            }
+            super.setSpan(span);
+          }
+        };
+    tracer.setSpan(previous);
+    failInstall.set(true);
+
+    // When the untraced delegate succeeds and the restore fails with an Error
+    assertThatThrownBy(() ->
+            TraceScope.runLenient(
+                tracer,
+                () -> Span.child(tracer, null),
+                () -> {
+                  armed.set(true);
+                  delegateRan.set(true);
+                }))
+        .isSameAs(restoreError);
+
+    // Then the Error stays loud instead of being contained like an Exception
+    assertThat(delegateRan.get()).isTrue();
+  }
+
+  @Test
   @DisplayName("should not self-suppress when untraced restore rethrows delegate failure")
   void shouldNotSelfSuppressWhenUntracedRestoreRethrowsDelegateFailure() {
     // Given an untraced delegate failing with X and a restore rethrowing the same X

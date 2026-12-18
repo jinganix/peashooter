@@ -59,6 +59,26 @@ class ErrorPolicyInterruptChainTest {
   }
 
   @Test
+  @DisplayName("should map checked failures consistently across every policy")
+  void shouldMapCheckedFailuresConsistentlyAcrossEveryPolicy() throws Exception {
+    java.io.IOException pending = new java.io.IOException("pending");
+    // TYPED with the witness matching propagates the same instance unwrapped.
+    assertThatThrownBy(() -> ErrorPolicy.TYPED.rethrowDelegate(pending, java.io.IOException.class))
+        .isSameAs(pending);
+    // CALLABLE propagates any checked Exception unwrapped.
+    assertThatThrownBy(() -> ErrorPolicy.CALLABLE.rethrowDelegate(pending, null)).isSameAs(pending);
+    // UNCHECKED wraps the checked failure in a CompletionException carrying it as cause.
+    assertThatThrownBy(() -> ErrorPolicy.UNCHECKED.rethrowDelegate(pending, null))
+        .isInstanceOfSatisfying(
+            CompletionException.class, thrown -> assertThat(thrown.getCause()).isSameAs(pending));
+    // Interrupt-carrying failures restore the interrupt flag.
+    Thread.interrupted();
+    CompletionException wrapped = new CompletionException(new InterruptedException("stop"));
+    assertThatThrownBy(() -> ErrorPolicy.TYPED.rethrowDelegate(wrapped, null)).isSameAs(wrapped);
+    assertThat(Thread.currentThread().isInterrupted()).isTrue();
+  }
+
+  @Test
   @DisplayName("should not restore an interrupt when the failure is ordinary")
   void shouldNotRestoreInterruptWhenFailureIsOrdinary() {
     Thread.interrupted();

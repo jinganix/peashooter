@@ -32,6 +32,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -106,5 +107,66 @@ class LockableRetryDiscardCapTest {
         .isLessThanOrEqualTo(LockableTaskQueue.MAX_HEAD_DISCARD_PER_RETRY + 1);
     // Follow-up scheduled for the remainder instead of draining unbounded on this tick.
     assertThat(retries.size()).isGreaterThan(1);
+  }
+
+  @Test
+  @DisplayName(
+      "should keep the backlog and release the claim when the follow-up retry cannot schedule")
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void shouldKeepBacklogAndReleaseClaimWhenFollowUpRetryCannotSchedule() {
+    List<Runnable> retries = new ArrayList<>();
+    ScheduledExecutorService rescheduler = mock(ScheduledExecutorService.class);
+    when(rescheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+        .thenAnswer(inv -> {
+          if (!retries.isEmpty()) {
+            throw new RejectedExecutionException("dead scheduler");
+          }
+          retries.add(inv.getArgument(0));
+          ScheduledFuture f = mock(ScheduledFuture.class);
+          when(f.isDone()).thenReturn(false);
+          return f;
+        });
+    AtomicBoolean lockable = new AtomicBoolean(false);
+    LockableTaskQueue queue =
+        new LockableTaskQueue(new ExecutionCountStats(), rescheduler) {
+          @Override
+          protected boolean tryLock(ExecutionStats stats) {
+            return lockable.get();
+          }
+
+          @Override
+          protected boolean shouldYield(ExecutionStats stats) {
+            return false;
+          }
+
+          @Override
+          protected void unlock() {}
+        };
+    RejectAll rejecting = new RejectAll();
+    AtomicInteger runs = new AtomicInteger();
+    int discarded = LockableTaskQueue.MAX_HEAD_DISCARD_PER_RETRY;
+    int survivors = 5;
+    for (int i = 0; i < discarded; i++) {
+      queue.execute(rejecting, () -> runs.incrementAndGet());
+    }
+    for (int i = 0; i < survivors; i++) {
+      queue.execute(Runnable::run, () -> runs.incrementAndGet());
+    }
+    rejecting.rejecting = true;
+
+    // When the retry tick hits the discard cap and the shared scheduler refuses the follow-up
+    retries.get(0).run();
+
+    // Then the surviving backlog stays queued and the dead runner claim is released
+    assertThat(runs.get()).isZero();
+    assertThat(queue.size()).isEqualTo(survivors);
+    assertThat(queue.hasPending()).isTrue();
+    assertThat(retries).hasSize(1);
+
+    // And the next submit claims the queue and drains the preserved backlog
+    lockable.set(true);
+    queue.execute(Runnable::run, () -> runs.incrementAndGet());
+    assertThat(runs.get()).isEqualTo(survivors + 1);
+    assertThat(queue.isIdle()).isTrue();
   }
 }

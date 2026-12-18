@@ -421,7 +421,7 @@ final class TraceScope {
       error = e;
       throw policy.<E>rethrowDelegate(e, type);
     } finally {
-      finishChecked(tracer, span, error, previous, policy, type);
+      finishChecked(tracer, span, error, previous);
     }
   }
 
@@ -478,12 +478,10 @@ final class TraceScope {
   }
 
   /**
-   * Checked finish counterpart: pending failures matching the policy propagate with their static
-   * type via declared {@code throws}; everything else checked surfaces wrapped.
+   * Checked finish counterpart: finish failures never masquerade as the delegate's witnessed type,
+   * so they propagate unchecked with the shared {@link ErrorPolicy#UNCHECKED} mapping.
    */
-  private static <E extends Throwable> void finishChecked(
-      Tracer tracer, Span span, Throwable error, Span previous, ErrorPolicy policy, Class<E> type)
-      throws E, Exception {
+  private static void finishChecked(Tracer tracer, Span span, Throwable error, Span previous) {
     Throwable pending = finishCollect(tracer, span, error, previous);
     if (pending != null) {
       // Finish failures (afterCall/restore) never masquerade as the delegate's witnessed type:
