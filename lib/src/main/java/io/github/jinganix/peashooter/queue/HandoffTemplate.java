@@ -56,13 +56,18 @@ final class HandoffTemplate {
    * rejection: the executor dispatched the command (possibly to another thread) and only then
    * threw, so the runner owns the drain and this box.
    *
-   * <p>Clearing the box, rejecting the head, or clearing the runner claim here would let a second
-   * runner start while the first still drains (breaking per-key order) and would notify a task that
+   * <p>The handshake claim decides: a runner that claimed it owns the drain, and a throw that
+   * claims it first means no runner can ever run that handshake (atomically, so a command the
+   * executor queued but has not started yet can neither drain a later handoff nor race this
+   * caller). Clearing the box, rejecting the head, or clearing the runner claim while a runner
+   * drains would let a second runner start (breaking per-key order) and would notify a task that
    * already ran. The failure is logged, never propagated: the submission/handoff succeeded.
+   *
+   * @return {@code true} when the runner owns the drain (handoff kept); {@code false} when the
+   *     handshake was claimed here, so the caller treats the throw as a scheduling rejection
    */
-  private static boolean startedElsewhere(HandoffBoxes.HandoffBox box, Thread caller, Throwable e) {
-    Thread runner = box.runnerThread.get();
-    if (runner == null || runner == caller) {
+  private static boolean runnerOwnsDrain(HandoffBoxes.HandoffBox box, Throwable e) {
+    if (box.runnerThread.get() == null && box.takeHandshake() != null) {
       return false;
     }
     log.warn(
@@ -83,9 +88,8 @@ final class HandoffTemplate {
    * returns) instead of risking a sync misclassification.
    *
    * <p>An inline task failure is never a scheduling rejection: the handshake is cleared and the
-   * failure propagates so fail-open paths preserve the backlog. Sync and rejection outcomes clear
-   * their handshake before returning; async outcomes detach (hot) and the runner clears the
-   * handshake after the drain, so no path retains caller/drain refs.
+   * failure propagates so fail-open paths preserve the backlog. Every outcome claims or clears its
+   * handshake, so no path retains caller/drain refs and a rejected command can never drain later.
    */
   static Result transfer(
       Executor handoff, Thread caller, Runnable asyncDrain, Consumer<Throwable> onReject) {
@@ -101,13 +105,13 @@ final class HandoffTemplate {
         hot.clear();
         throw e;
       }
-      if (startedElsewhere(hot, caller, e)) {
+      if (runnerOwnsDrain(hot, e)) {
         // The command started on another thread: the runner owns the drain and this box. Detach
         // so this thread cannot reuse a box the runner still touches.
         HandoffBoxes.detach();
         return Result.ASYNC_RETURN;
       }
-      hot.clear();
+      HandoffBoxes.retire(hot);
       onReject.accept(e);
       return Result.REJECT_LOOP;
     } finally {
@@ -118,7 +122,7 @@ final class HandoffTemplate {
       return Result.SYNC_LOOP;
     }
     // Async: detach only — the handshake stays alive for the runner that has not started yet
-    // (it clears it after the drain); clearing here would lose the drain.
+    // (it claims it on start); clearing here would lose the drain.
     HandoffBoxes.detach();
     return Result.ASYNC_RETURN;
   }
@@ -135,8 +139,8 @@ final class HandoffTemplate {
         cold.clear();
         throw e;
       }
-      if (startedElsewhere(cold, caller, e)) {
-        // The runner owns the single-use cold box and clears the handshake after its drain.
+      if (runnerOwnsDrain(cold, e)) {
+        // The runner owns the single-use cold box and its claimed handshake.
         return Result.ASYNC_RETURN;
       }
       cold.clear();
@@ -149,8 +153,8 @@ final class HandoffTemplate {
       cold.clear();
       return Result.SYNC_LOOP;
     }
-    // Async: no clear — the runner that has not started yet owns the handshake and clears it
-    // after the drain; clearing here would lose the drain.
+    // Async: no clear — the runner that has not started yet owns the handshake and claims it on
+    // start; clearing here would lose the drain.
     return Result.ASYNC_RETURN;
   }
 
@@ -197,12 +201,12 @@ final class HandoffTemplate {
         HandoffBoxes.reinstall(hot);
         throw e;
       }
-      if (startedElsewhere(hot, caller, e)) {
+      if (runnerOwnsDrain(hot, e)) {
         // The runner started on another thread and owns this already-detached box: leave the
         // trigger queued and the runner claim held, and do not fail the accepted submission.
         return;
       }
-      HandoffBoxes.reinstall(hot);
+      HandoffBoxes.retire(hot);
       onReject.accept(e);
       return;
     } finally {
@@ -213,7 +217,7 @@ final class HandoffTemplate {
       HandoffBoxes.reinstall(hot);
       return;
     }
-    // Async: the runner owns the detached box (it clears the handshake after the drain).
+    // Async: the runner owns the detached box (it claims the handshake on start).
   }
 
   /** Re-entrant submit: allocates a single-use drain-through box, never touches thread-local. */
@@ -228,8 +232,8 @@ final class HandoffTemplate {
         cold.clear();
         throw e;
       }
-      if (startedElsewhere(cold, caller, e)) {
-        // The runner owns the single-use cold box and clears the handshake after its drain.
+      if (runnerOwnsDrain(cold, e)) {
+        // The runner owns the single-use cold box and its claimed handshake.
         return;
       }
       cold.clear();
@@ -241,6 +245,6 @@ final class HandoffTemplate {
     if (cold.runnerThread.get() == caller) {
       cold.clear();
     }
-    // Async cold: no clear — the runner owns the handshake and clears it after the drain.
+    // Async cold: no clear — the runner owns the handshake and claims it on start.
   }
 }

@@ -52,4 +52,23 @@ class W3CContextInjectVersionTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("01");
   }
+
+  @Test
+  @DisplayName("should carry the tracestate when injecting from a 00 context")
+  void shouldCarryTracestateWhenInjectingFrom00Context() {
+    // Given a version 00 context and an opaque tracestate
+    W3CTraceContext.Context context =
+        W3CTraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    Span span = Span.ofIds(context.traceId(), TraceIds.nextSpanId(), null);
+    String tracestate = "rojo=00f067aa0ba902b7";
+
+    // When re-emitting headers from the context
+    W3CTraceContext.Headers headers = W3CTraceContext.inject(context, span, tracestate);
+
+    // Then the sampled flag and tracestate survive; a blank tracestate stays absent
+    assertThat(headers.traceparent())
+        .isEqualTo("00-" + span.getTraceId() + "-" + span.getSpanId() + "-01");
+    assertThat(headers.tracestate()).isSameAs(tracestate);
+    assertThat(W3CTraceContext.inject(context, span, "   ").tracestate()).isNull();
+  }
 }

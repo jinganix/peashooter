@@ -52,10 +52,17 @@ final class SpanScope implements SpanAccessor.Scope {
     if (!closed.compareAndSet(false, true)) {
       return;
     }
-    if (previous == null) {
-      owner.clearSpan();
-    } else {
-      owner.setSpan(previous);
+    try {
+      if (previous == null) {
+        owner.clearSpan();
+      } else {
+        owner.setSpan(previous);
+      }
+    } catch (Throwable restoreFailure) {
+      // A failed restore must not consume the scope: the installed span is still on the
+      // thread, so a retry close restores it instead of leaking it into the next task.
+      closed.set(false);
+      throw restoreFailure;
     }
   }
 }

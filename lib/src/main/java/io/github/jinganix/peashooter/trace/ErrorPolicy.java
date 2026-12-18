@@ -96,22 +96,4 @@ public enum ErrorPolicy {
     }
     throw new CompletionException(failure);
   }
-
-  /**
-   * Rethrows a finish-pending failure (afterCall/restore) per this policy: the same mapping as
-   * {@link #rethrowDelegate}, kept as a named entry point so finish failures cannot silently drift
-   * to a different rule.
-   *
-   * @param pending pending failure, must not be {@code null}
-   * @param type witness for {@link #TYPED}, or {@code null} otherwise
-   * @param <E> witnessed checked failure type
-   * @return never returns normally; always throws the translated failure
-   * @throws E when {@code pending} is the witnessed type and this policy is {@link #TYPED}
-   * @throws Exception when {@code pending} is a checked {@link Exception} and this policy is {@link
-   *     #CALLABLE}
-   */
-  public <E extends Throwable> RuntimeException rethrowPending(Throwable pending, Class<E> type)
-      throws E, Exception {
-    throw rethrowDelegate(pending, type);
-  }
 }

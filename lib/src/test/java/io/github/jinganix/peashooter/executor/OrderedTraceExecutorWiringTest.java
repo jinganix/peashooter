@@ -253,6 +253,46 @@ class OrderedTraceExecutorWiringTest {
   }
 
   @Test
+  @DisplayName(
+      "should reuse a default selector's tracer and pool size when built from the selector")
+  void shouldReuseDefaultSelectorTracerAndPoolSizeWhenBuiltFromSelector() {
+    // Given a DefaultExecutorSelector over a two-thread pool with a custom tracer
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      CountingTracer tracer = new CountingTracer();
+      OrderedTraceExecutor executor =
+          OrderedTraceExecutor.builder(new DefaultExecutorSelector(new TraceExecutor(pool, tracer)))
+              .build();
+
+      // Then the facade reuses that tracer and sizes multi-key calls from the pool
+      assertThat(executor.getTracer()).isSameAs(tracer);
+      assertThatThrownBy(() -> executor.executeSync(List.of("sel-a", "sel-b", "sel-c"), () -> {}))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("only 2 can run concurrently");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  @DisplayName("should honor an explicit tracer override on the selector builder")
+  void shouldHonorExplicitTracerOverrideOnSelectorBuilder() {
+    // Given a custom selector builder and an explicit tracer
+    CountingTracer tracer = new CountingTracer();
+
+    // When
+    OrderedTraceExecutor executor =
+        OrderedTraceExecutor.builder((queue, sync) -> DirectExecutor.INSTANCE)
+            .tracer(tracer)
+            .build();
+
+    // Then the explicit tracer wins and records the work
+    assertThat(executor.getTracer()).isSameAs(tracer);
+    executor.executeSync("sel-tracer-key", () -> {});
+    assertThat(tracer.beforeCalls.get()).isGreaterThan(0);
+  }
+
+  @Test
   @DisplayName("should trace the queue runner with the builder tracer, not the backing tracer")
   void shouldTraceQueueRunnerWithBuilderTracerNotBackingTracer() {
     // Given a TraceExecutor whose own tracer differs from the builder's tracer

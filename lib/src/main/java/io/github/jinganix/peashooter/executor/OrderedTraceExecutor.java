@@ -132,9 +132,6 @@ public class OrderedTraceExecutor {
   private OrderedTraceExecutor(Builder builder) {
     Objects.requireNonNull(builder, "builder");
     Executor executor = builder.backing;
-    if (executor == null && builder.selector == null) {
-      throw new NullPointerException("either a backing executor or a selector is required");
-    }
     TaskQueueProvider resolvedQueues =
         builder.queues != null ? builder.queues : new CaffeineTaskQueueProvider();
     ExecutorSelector selector;

@@ -37,10 +37,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code java.util.concurrent} executors do). Without it the handshake degrades to an async
  * transfer: the caller returns instead of looping inline and never releases a held external lock
  * early. At worst a racing inline handoff costs one extra async hop; an async handoff is never
- * misclassified as sync. The same contract covers the reverse direction: a caller unwinding a
- * throwing {@code execute()} reads {@link HandoffBox#runnerThread} to tell a started runner from a
- * scheduling rejection, so without happens-before such a failure counts as a rejection (the
- * head/trigger is discarded and notified) even though the command may run.
+ * misclassified as sync. A caller unwinding a throwing {@code execute()} decides "scheduling
+ * failure vs. accepted" by atomically claiming the handshake ({@link HandoffBox#takeHandshake()}):
+ * whichever side claims it wins, so a command the executor dispatched can never drain a later
+ * handoff and a rejection never leaves a live drainer behind. {@link HandoffBox#runnerThread} is
+ * only an early hint that the command started.
  */
 final class HandoffBoxes {
   private HandoffBoxes() {}
@@ -62,8 +63,8 @@ final class HandoffBoxes {
     /**
      * Thread that started this handoff's command, or {@code null} before it starts. Only the
      * handoff caller resets it (via {@link #clear()}); a runner never does, so it stays set after
-     * the drain completes and the caller can still tell a started runner from a scheduling
-     * rejection while unwinding a throwing {@code execute()}.
+     * the drain completes and the caller can still tell an inline run (this caller's thread) from a
+     * runner that started on another thread while unwinding a throwing {@code execute()}.
      */
     final AtomicReference<Thread> runnerThread = new AtomicReference<>();
 
@@ -107,17 +108,16 @@ final class HandoffBoxes {
     public void run() {
       Thread current = Thread.currentThread();
       runnerThread.set(current);
-      Handshake currentHandshake = handshake.get();
+      // Claim the handshake atomically: the throw path claims it the same way, so exactly one of
+      // "this runner drains" and "the caller treats the throw as a scheduling failure" wins even
+      // when the executor dispatched the command and threw before this thread started.
+      Handshake currentHandshake = handshake.getAndSet(null);
       if (drainThrough) {
         // Submit path: no caller drain loop exists, so the drain runs through the executor
         // itself (preserving executor interposition such as depth guards). Thread identity
         // tells the caller whether it ran inline.
         if (currentHandshake != null) {
-          try {
-            currentHandshake.asyncDrain().run();
-          } finally {
-            handshake.set(null);
-          }
+          currentHandshake.asyncDrain().run();
         }
         return;
       }
@@ -125,16 +125,23 @@ final class HandoffBoxes {
       if (currentHandshake != null && current == currentHandshake.caller() && !returned) {
         inlineSuppressed.set(true);
       } else if (currentHandshake != null) {
-        // Async consumer: the caller already detached (hot) or never retained (cold) this box,
-        // so dropping the handshake after the drain keeps no caller/drain refs behind. The
-        // caller must not clear it: the async runner may not have started when the caller
-        // returns, and an early clear would lose the drain.
-        try {
-          currentHandshake.asyncDrain().run();
-        } finally {
-          handshake.set(null);
-        }
+        // Async consumer: the caller already detached (hot) or never retained (cold) this box, so
+        // the claimed handshake leaves no caller/drain refs behind. The caller must not clear it:
+        // the async runner may not have started when the caller returns, and an early clear would
+        // lose the drain.
+        currentHandshake.asyncDrain().run();
       }
+    }
+
+    /**
+     * Atomically claims the pending handshake from a throwing {@code execute()}: a {@code null}
+     * result means a runner already claimed it and owns the drain, while a non-null result means no
+     * runner will ever run this handshake, so the throw is a scheduling failure.
+     *
+     * @return claimed handshake, or {@code null} when the runner already took it
+     */
+    Handshake takeHandshake() {
+      return handshake.getAndSet(null);
     }
 
     boolean isSyncInline(Thread caller) {
@@ -165,5 +172,17 @@ final class HandoffBoxes {
   static void reinstall(HandoffBox box) {
     box.clear();
     BOX.set(box);
+  }
+
+  /**
+   * Retires a box handed to an executor whose throw was treated as a scheduling failure: clears the
+   * handshake so a worker the executor may still run does nothing, and drops the box from the
+   * thread-local so it is never reused while that worker can still reach it.
+   */
+  static void retire(HandoffBox box) {
+    box.clear();
+    if (BOX.get() == box) {
+      BOX.remove();
+    }
   }
 }
